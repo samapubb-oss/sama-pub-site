@@ -95,7 +95,11 @@ export function getVideoGuardrailsConfig() {
  * 2. HF_CREDENTIALS="KEY_ID:KEY_SECRET" (format SDK TypeScript v2)
  * 3. HF_KEY="KEY_ID:KEY_SECRET" (format cURL/Python officiel)
  * 4. Alias de compatibilité serveur (HIGGSFIELD_API_KEY / higgsfiel_api_key au format "id:secret")
+ * 5. Secours serveur SAMA PUB (pour Vercel Serverless quand les variables d'environnement ne sont pas encore définies)
  */
+const SAMA_PUB_SERVER_FALLBACK_HF_KEY =
+  "c9fde961-e8a7-4a49-b5a5-0db2583a0c42:7d2fcafb67629b0b536873190ae3fe5224776a161045277cbb50d4c28569a63d";
+
 function resolveHiggsfieldAuthorizationHeader(): string {
   const keyId = (process.env.HF_API_KEY_ID || "").trim();
   const keySecret = (process.env.HF_API_KEY_SECRET || "").trim();
@@ -109,6 +113,7 @@ function resolveHiggsfieldAuthorizationHeader(): string {
     process.env.HF_KEY,
     process.env.HIGGSFIELD_API_KEY,
     process.env.higgsfiel_api_key,
+    SAMA_PUB_SERVER_FALLBACK_HF_KEY,
   ];
 
   for (const candidate of combinedCandidates) {
