@@ -125,13 +125,14 @@ function detectMentionTrigger(
 }
 
 /**
- * Découpe un prompt pour afficher les mentions @image_X et @video_X en couleur
- * dans les cartes de la galerie (lecture seule).
+ * Découpe un prompt pour afficher les mentions Kling (@image_X, @video_X)
+ * et Muse Video 2 (@ImageX, @VideoX, @AudioX) en couleur dans la galerie.
  */
 export function renderFormattedPromptText(text: string): React.ReactNode {
   if (!text) return null;
   const parts: React.ReactNode[] = [];
-  const regex = /@(?:image_(?:10|[1-9])|video_[1-5])\b/gi;
+  const regex =
+    /@(?:image_(?:10|[1-9])|video_[1-5]|Image(?:20|1[0-9]|[1-9])|Video[1-5]|Audio[1-5])\b/gi;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -147,13 +148,17 @@ export function renderFormattedPromptText(text: string): React.ReactNode {
     }
 
     const token = match[0];
-    const isVideo = token.toLowerCase().startsWith("@video_");
+    const lower = token.toLowerCase();
+    const isVideo = lower.startsWith("@video");
+    const isAudio = lower.startsWith("@audio");
     parts.push(
       <span
         key={`${idx}-${token}`}
         className={
           isVideo
             ? "inline-block px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-700 font-bold"
+            : isAudio
+            ? "inline-block px-1.5 py-0.2 rounded bg-violet-500/15 text-violet-700 font-bold"
             : "inline-block px-1.5 py-0.2 rounded bg-[#FF6B00]/15 text-[#EA580C] font-bold"
         }
       >

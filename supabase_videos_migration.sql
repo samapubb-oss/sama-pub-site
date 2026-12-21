@@ -30,6 +30,20 @@ CREATE TABLE IF NOT EXISTS public.video_generations (
   updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
+-- Colonnes additionnelles pour Muse Video 2 (Venice) & stockage persistant
+ALTER TABLE public.video_generations
+  ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'higgsfield'
+    CHECK (provider IN ('higgsfield', 'venice')),
+  ADD COLUMN IF NOT EXISTS download_url TEXT,
+  ADD COLUMN IF NOT EXISTS storage_path TEXT,
+  ADD COLUMN IF NOT EXISTS thumbnail_url TEXT,
+  ADD COLUMN IF NOT EXISTS execution_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS average_execution_time_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS credits_refunded BOOLEAN;
+
+CREATE INDEX IF NOT EXISTS idx_video_generations_provider_created_at
+  ON public.video_generations (provider, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_video_generations_created_at
   ON public.video_generations (created_at DESC);
 

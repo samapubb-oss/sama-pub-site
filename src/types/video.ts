@@ -1,14 +1,41 @@
+export type VideoProvider = "higgsfield" | "venice";
+
 export type KlingV4Mode =
   | "text-to-video"
   | "image-to-video"
   | "reference-to-video"
   | "video-edit";
 
+export type MuseV2Mode =
+  | "text-to-video"
+  | "image-to-video"
+  | "reference-to-video"
+  | "video-to-video"
+  | "extend-video";
+
+export type MuseV2ModelId =
+  | "muse-video-2-text-to-video"
+  | "muse-video-2-image-to-video"
+  | "muse-video-2-reference-to-video"
+  | "muse-video-2-video-to-video"
+  | "muse-video-2-extend-video";
+
+export type VideoGenerationMode = KlingV4Mode | MuseV2Mode;
+
 export type KlingV4Resolution = "720p" | "1080p";
 
 export type KlingV4TextAspectRatio = "16:9" | "9:16" | "1:1" | "21:9";
 
 export type KlingV4ExtendedAspectRatio = KlingV4TextAspectRatio | "adaptive";
+
+export type MuseV2AspectRatio =
+  | "auto"
+  | "16:9"
+  | "9:16"
+  | "1:1"
+  | "4:3"
+  | "3:4"
+  | "21:9";
 
 export type VideoGenerationStatus =
   | "queued"
@@ -20,9 +47,10 @@ export type VideoGenerationStatus =
 
 export interface VideoGenerationRecord {
   id: string;
+  provider?: VideoProvider;
   request_id: string | null;
   idempotency_key: string;
-  mode: KlingV4Mode;
+  mode: VideoGenerationMode;
   model_id: string;
   prompt: string | null;
   duration: number;
@@ -33,6 +61,12 @@ export interface VideoGenerationRecord {
   status: VideoGenerationStatus;
   status_url: string | null;
   cancel_url: string | null;
+  download_url?: string | null;
+  storage_path?: string | null;
+  thumbnail_url?: string | null;
+  execution_duration_ms?: number | null;
+  average_execution_time_ms?: number | null;
+  credits_refunded?: boolean | null;
   video_url: string | null;
   expires_at: string | null;
   estimated_cost_usd: number;
@@ -52,8 +86,10 @@ export interface VideoQuotaSummary {
 }
 
 export interface CreateVideoPayload {
-  mode: KlingV4Mode;
+  provider?: VideoProvider;
+  mode: VideoGenerationMode;
   prompt?: string;
+  negative_prompt?: string;
   duration: number;
   resolution: KlingV4Resolution;
   aspect_ratio?: string;
@@ -62,7 +98,10 @@ export interface CreateVideoPayload {
   image_urls?: string[];
   video_url?: string;
   video_urls?: string[];
+  reference_image_urls?: string[];
+  reference_video_urls?: string[];
+  reference_audio_urls?: string[];
+  thumbnail_url?: string;
   total_input_video_duration_sec?: number;
   idempotency_key?: string;
 }
-

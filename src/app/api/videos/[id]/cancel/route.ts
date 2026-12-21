@@ -56,6 +56,20 @@ export async function POST(
       );
     }
 
+    if (
+      row.provider === "venice" ||
+      String(row.model_id || "").startsWith("muse-video-2")
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "L'API Venice ne permet pas d'annuler une génération Muse Video 2 déjà lancée. Patientez jusqu'à la fin du rendu.",
+        },
+        { status: 400 }
+      );
+    }
+
     if (row.status !== "queued") {
       return NextResponse.json(
         {

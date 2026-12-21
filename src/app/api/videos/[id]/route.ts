@@ -5,6 +5,8 @@ import {
   deleteHiggsfieldRequestData,
   sanitizeDiagnosticText,
 } from "@/lib/higgsfield";
+import { VIDEO_STORAGE_BUCKET } from "@/lib/venice-models";
+import { completeVeniceVideo, revokeVeniceDownloadUrl } from "@/lib/venice";
 import { TERMINAL_VIDEO_STATUSES } from "@/lib/video-pricing";
 
 export const dynamic = "force-dynamic";
@@ -46,7 +48,9 @@ export async function DELETE(
 
     const { data: existing, error: fetchError } = await supabaseAdmin
       .from("video_generations")
-      .select("id, request_id, status, cancel_url")
+      .select(
+        "id, provider, model_id, request_id, status, cancel_url, storage_path, download_url"
+      )
       .eq("id", id)
       .maybeSingle();
 
@@ -64,14 +68,36 @@ export async function DELETE(
       );
     }
 
-    if (existing?.request_id) {
-      if (existing.status === "queued") {
-        await cancelHiggsfieldQueuedJob({
-          requestId: existing.request_id,
-          cancelUrl: existing.cancel_url,
-        }).catch(() => null);
-      } else if (TERMINAL_VIDEO_STATUSES.has(existing.status)) {
-        await deleteHiggsfieldRequestData(existing.request_id);
+    if (existing) {
+      const isVenice =
+        existing.provider === "venice" ||
+        String(existing.model_id || "").startsWith("muse-video-2");
+
+      if (isVenice) {
+        if (existing.storage_path) {
+          await supabaseAdmin.storage
+            .from(VIDEO_STORAGE_BUCKET)
+            .remove([existing.storage_path])
+            .catch(() => null);
+        }
+        if (existing.download_url) {
+          await revokeVeniceDownloadUrl(existing.download_url).catch(() => null);
+        }
+        if (existing.request_id && existing.model_id) {
+          await completeVeniceVideo({
+            model: existing.model_id,
+            queueId: existing.request_id,
+          }).catch(() => null);
+        }
+      } else if (existing.request_id) {
+        if (existing.status === "queued") {
+          await cancelHiggsfieldQueuedJob({
+            requestId: existing.request_id,
+            cancelUrl: existing.cancel_url,
+          }).catch(() => null);
+        } else if (TERMINAL_VIDEO_STATUSES.has(existing.status)) {
+          await deleteHiggsfieldRequestData(existing.request_id);
+        }
       }
     }
 

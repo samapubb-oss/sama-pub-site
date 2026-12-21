@@ -30,7 +30,16 @@ import {
   X,
   Plus,
   Layers,
+  Wand2,
+  FastForward,
+  RotateCcw,
+  HardDrive,
 } from "lucide-react";
+import { getMuseModelLabel, isMuseV2Mode } from "@/lib/venice-models";
+import {
+  MuseVideoStudioForm,
+  type MusePrefillPayload,
+} from "./MuseVideoStudioForm";
 import {
   ALLOWED_IMAGE_MIME_TYPES,
   ALLOWED_VIDEO_MIME_TYPES,
@@ -58,8 +67,10 @@ import type {
   KlingV4Mode,
   KlingV4Resolution,
   KlingV4TextAspectRatio,
+  MuseV2AspectRatio,
   VideoGenerationRecord,
   VideoGenerationStatus,
+  VideoProvider,
   VideoQuotaSummary,
 } from "@/types/video";
 import {
@@ -152,11 +163,34 @@ function probeLocalVideoDurationSec(previewUrl: string): Promise<number> {
   });
 }
 
-function getExpirationState(expiresAt: string | null) {
+function isVeniceRecord(vid: VideoGenerationRecord): boolean {
+  return (
+    vid.provider === "venice" ||
+    String(vid.model_id || "").startsWith("muse-video-2")
+  );
+}
+
+function formatElapsedTime(ms: number): string {
+  const safeSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(safeSec / 60);
+  const secs = safeSec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function getExpirationState(expiresAt: string | null, isVenice = false) {
   if (!expiresAt) {
+    if (isVenice) {
+      return {
+        isExpired: false,
+        isExpiringSoon: false,
+        isPermanent: true,
+        label: "Stockée durablement (Supabase Storage)",
+      };
+    }
     return {
       isExpired: false,
       isExpiringSoon: false,
+      isPermanent: false,
       label: "Valable 7 jours chez Higgsfield",
     };
   }
@@ -166,6 +200,7 @@ function getExpirationState(expiresAt: string | null) {
     return {
       isExpired: false,
       isExpiringSoon: false,
+      isPermanent: false,
       label: "Valable 7 jours",
     };
   }
@@ -183,6 +218,7 @@ function getExpirationState(expiresAt: string | null) {
     return {
       isExpired: true,
       isExpiringSoon: false,
+      isPermanent: false,
       label: `Expirée le ${formattedDate}`,
     };
   }
@@ -194,6 +230,7 @@ function getExpirationState(expiresAt: string | null) {
     return {
       isExpired: false,
       isExpiringSoon: true,
+      isPermanent: false,
       label: `Expire bientôt : ${formattedDate} (${hoursLeft} h restantes)`,
     };
   }
@@ -201,6 +238,7 @@ function getExpirationState(expiresAt: string | null) {
   return {
     isExpired: false,
     isExpiringSoon: false,
+    isPermanent: false,
     label: `Expire le ${formattedDate} (${daysLeft} j restants)`,
   };
 }
@@ -255,7 +293,9 @@ function renderStatusBadge(status: VideoGenerationStatus) {
 
 function getModeDisplayLabel(mode: string): string {
   if (mode === "reference-to-video") return "Références";
-  if (mode === "image-to-video") return "Cadres (Image → Vidéo)";
+  if (mode === "image-to-video") return "Image → Vidéo";
+  if (mode === "video-to-video") return "Modifier";
+  if (mode === "extend-video") return "Prolonger";
   if (mode === "video-edit") return "Édition vidéo";
   return "Texte → Vidéo";
 }
@@ -267,6 +307,14 @@ interface VideoCreationSectionProps {
 export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
   onActiveJobsCountChange,
 }) => {
+  // --- Engine / Provider selection : Kling 4.0 (Higgsfield) vs Muse Video 2 (Venice) ---
+  const [activeProvider, setActiveProvider] =
+    useState<VideoProvider>("venice");
+  const [musePrefill, setMusePrefill] = useState<MusePrefillPayload | null>(
+    null
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
   // --- Mode selection ---
   // Top switch: "text" vs "media" (where "media" exposes "Références: 10 images + 5 vidéos" and "Cadres: jusqu'à 10 images")
   const [mode, setMode] = useState<
@@ -1237,50 +1285,209 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
     return addedVideoTags;
   };
 
+  const handleMuseVideoCreated = useCallback(
+    (created: VideoGenerationRecord) => {
+      setVideos((prev) => [
+        created,
+        ...prev.filter((v) => v.id !== created.id),
+      ]);
+      pollStartedAtRef.current.set(created.id, Date.now());
+      showToast(
+        "Génération Muse Video 2 lancée ! Le rendu continue en tâche de fond même si vous fermez la page."
+      );
+      fetchVideos(true);
+      setMobileTab("gallery");
+    },
+    [fetchVideos, showToast]
+  );
+
+  const handleRegenerateVideo = useCallback(
+    (vid: VideoGenerationRecord) => {
+      const venice = isVeniceRecord(vid);
+      if (venice) {
+        const targetMode = isMuseV2Mode(vid.mode)
+          ? vid.mode
+          : "text-to-video";
+        setActiveProvider("venice");
+        setMusePrefill({
+          nonce: Date.now(),
+          mode: targetMode,
+          prompt: vid.prompt || "",
+          duration: vid.duration,
+          aspectRatio: (vid.aspect_ratio || "9:16") as MuseV2AspectRatio,
+          sourceImageUrl: vid.input_image_url || undefined,
+        });
+      } else {
+        setActiveProvider("higgsfield");
+        if (
+          vid.mode === "text-to-video" ||
+          vid.mode === "reference-to-video" ||
+          vid.mode === "image-to-video"
+        ) {
+          setMode(vid.mode);
+        }
+        setPrompt(vid.prompt || "");
+        setDuration(vid.duration);
+        setResolution(vid.resolution);
+        if (
+          vid.aspect_ratio === "16:9" ||
+          vid.aspect_ratio === "9:16" ||
+          vid.aspect_ratio === "1:1" ||
+          vid.aspect_ratio === "21:9"
+        ) {
+          setTextAspectRatio(vid.aspect_ratio);
+        }
+        refreshIntentKey();
+      }
+      setMobileTab("studio");
+      showToast("Paramètres rechargés dans le studio pour régénération.");
+    },
+    [refreshIntentKey, showToast]
+  );
+
+  const handleEditWithMuse = useCallback(
+    (vid: VideoGenerationRecord) => {
+      if (!vid.video_url) return;
+      setActiveProvider("venice");
+      setMusePrefill({
+        nonce: Date.now(),
+        mode: "video-to-video",
+        prompt: "",
+        duration: Math.max(4, Math.min(30, vid.duration || 5)),
+        aspectRatio:
+          vid.aspect_ratio === "16:9" || vid.aspect_ratio === "9:16"
+            ? vid.aspect_ratio
+            : "auto",
+        sourceVideoUrl: vid.video_url,
+        sourceVideoName: `Vidéo ${vid.id.slice(0, 6)}.mp4`,
+      });
+      setMobileTab("studio");
+      showToast("Vidéo chargée dans Muse Video 2 → Modifier.");
+    },
+    [showToast]
+  );
+
+  const handleExtendWithMuse = useCallback(
+    (vid: VideoGenerationRecord) => {
+      if (!vid.video_url) return;
+      setActiveProvider("venice");
+      setMusePrefill({
+        nonce: Date.now(),
+        mode: "extend-video",
+        prompt: "",
+        duration: 5,
+        aspectRatio:
+          vid.aspect_ratio === "16:9" || vid.aspect_ratio === "9:16"
+            ? vid.aspect_ratio
+            : "auto",
+        sourceVideoUrl: vid.video_url,
+        sourceVideoName: `Vidéo ${vid.id.slice(0, 6)}.mp4`,
+      });
+      setMobileTab("studio");
+      showToast("Vidéo chargée dans Muse Video 2 → Prolonger.");
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    if (activeJobs.length === 0) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [activeJobs.length]);
+
   return (
     <div className="space-y-4 sm:space-y-6">
-      {/* En-tête Studio Vidéo + Garde-fous Quotas */}
-      <div className="bg-white rounded-2xl p-3.5 sm:p-5 border border-slate-100 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-[#FFF7ED] to-[#FFEDD5] text-sama-orange border border-orange-200/80 flex items-center justify-center shrink-0 shadow-xs">
-            <Video className="w-5 h-5 text-sama-orange" />
+      {/* En-tête Studio Vidéo + Sélecteur Kling 4.0 / Muse Video 2 + Garde-fous Quotas */}
+      <div className="bg-white rounded-2xl p-3.5 sm:p-5 border border-slate-100 shadow-xs space-y-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-[#FFF7ED] to-[#FFEDD5] text-sama-orange border border-orange-200/80 flex items-center justify-center shrink-0 shadow-xs">
+              <Video className="w-5 h-5 text-sama-orange" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
+                  Studio Création Vidéo IA
+                </h2>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-slate-900 text-white uppercase tracking-wider shrink-0">
+                  <Sparkles className="w-2.5 h-2.5 text-sama-orange" />
+                  {activeProvider === "venice" ? "Muse Video 2 · Venice" : "Kling 4.0 · Higgsfield"}
+                </span>
+              </div>
+              <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">
+                {activeProvider === "venice"
+                  ? "Muse Video 2 (4–30 s · 720p · audio & dialogues natifs · stockage permanent)."
+                  : `Kling 4.0 (3–${effectiveMaxDuration} s · 720p/1080p · références & cadres clés).`}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
-                Création Vidéo IA Kling 4.0
-              </h2>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-slate-900 text-white uppercase tracking-wider shrink-0">
-                <Sparkles className="w-2.5 h-2.5 text-sama-orange" />
-                Higgsfield
+
+          {/* Compteurs Quotas en direct */}
+          <div className="flex items-center gap-2 text-xs shrink-0 self-stretch lg:self-auto justify-between lg:justify-end border-t lg:border-t-0 pt-2.5 lg:pt-0 border-slate-100">
+            <div className="flex-1 lg:flex-initial px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/60 flex items-center justify-center lg:justify-start gap-1.5 text-[11px]">
+              <Clock className="w-3 h-3 text-slate-400" />
+              <span className="text-slate-500">Aujourd&apos;hui :</span>
+              <span className="font-bold text-slate-900 font-mono">
+                {quotas.usedToday}/{quotas.maxDailyGenerations}
               </span>
             </div>
-            <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">
-              <span className="sm:hidden">
-                Vidéos publicitaires haute conversion (3 à {effectiveMaxDuration}s).
+            <div className="flex-1 lg:flex-initial px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/60 flex items-center justify-center lg:justify-start gap-1.5 text-[11px]">
+              <span className="text-slate-500">Budget :</span>
+              <span className="font-bold text-slate-900 font-mono">
+                {formatUsd(quotas.usedThisMonthUsd)} / {formatUsd(quotas.maxMonthlyBudgetUsd)}
               </span>
-              <span className="hidden sm:inline">
-                Générez des publicités et séquences vidéo (3 à {effectiveMaxDuration}s) par texte, références ou cadres clés.
-              </span>
-            </p>
+            </div>
           </div>
         </div>
 
-        {/* Compteurs Quotas en direct */}
-        <div className="flex items-center gap-2 text-xs shrink-0 self-stretch sm:self-auto justify-between sm:justify-end border-t sm:border-t-0 pt-2.5 sm:pt-0 border-slate-100">
-          <div className="flex-1 sm:flex-initial px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/60 flex items-center justify-center sm:justify-start gap-1.5 text-[11px]">
-            <Clock className="w-3 h-3 text-slate-400" />
-            <span className="text-slate-500">Aujourd&apos;hui :</span>
-            <span className="font-bold text-slate-900 font-mono">
-              {quotas.usedToday}/{quotas.maxDailyGenerations}
+        {/* Sélecteur Moteur Principal : Kling 4.0 / Muse Video 2 */}
+        <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-slate-100/90 border border-slate-200/80">
+          <button
+            type="button"
+            onClick={() => setActiveProvider("higgsfield")}
+            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              activeProvider === "higgsfield"
+                ? "bg-white text-slate-900 shadow-sm ring-1 ring-slate-200"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Film
+              className={`w-4 h-4 shrink-0 ${
+                activeProvider === "higgsfield" ? "text-sama-orange" : "text-slate-400"
+              }`}
+            />
+            <span>Kling 4.0</span>
+            <span className="hidden sm:inline text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500">
+              1080p
             </span>
-          </div>
-          <div className="flex-1 sm:flex-initial px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/60 flex items-center justify-center sm:justify-start gap-1.5 text-[11px]">
-            <span className="text-slate-500">Budget :</span>
-            <span className="font-bold text-slate-900 font-mono">
-              {formatUsd(quotas.usedThisMonthUsd)} / {formatUsd(quotas.maxMonthlyBudgetUsd)}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveProvider("venice")}
+            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              activeProvider === "venice"
+                ? "bg-slate-950 text-white shadow-sm ring-1 ring-slate-900"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Sparkles
+              className={`w-4 h-4 shrink-0 ${
+                activeProvider === "venice" ? "text-sama-orange" : "text-slate-400"
+              }`}
+            />
+            <span>Muse Video 2</span>
+            <span
+              className={`hidden sm:inline text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                activeProvider === "venice"
+                  ? "bg-sama-orange/20 text-orange-300"
+                  : "bg-orange-50 text-sama-orange"
+              }`}
+            >
+              Audio natif · 0,05 $/s
             </span>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -1332,24 +1539,44 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
         </div>
       )}
 
-      {/* Avertissement rétention 7 jours Higgsfield */}
-      <div className="bg-sky-50/70 border border-sky-200/80 rounded-xl sm:rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-sky-950">
-        <div className="flex items-center gap-2 min-w-0">
-          <Info className="w-4 h-4 text-sky-600 shrink-0" />
-          <p className="text-[11px] sm:text-xs leading-relaxed truncate sm:whitespace-normal">
-            <span className="font-bold">Conservation 7 jours :</span>{" "}
-            <span className="sm:hidden">téléchargez vos vidéos dans la galerie pour les conserver.</span>
-            <span className="hidden sm:inline">les liens vidéo générés expirent au bout de 7 jours. Utilisez le bouton « Télécharger » dans la galerie pour les sauvegarder sur votre appareil.</span>
-          </p>
+      {/* Bandeau d'information contextuel selon le moteur sélectionné */}
+      {activeProvider === "higgsfield" ? (
+        <div className="bg-sky-50/70 border border-sky-200/80 rounded-xl sm:rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-sky-950">
+          <div className="flex items-center gap-2 min-w-0">
+            <Info className="w-4 h-4 text-sky-600 shrink-0" />
+            <p className="text-[11px] sm:text-xs leading-relaxed truncate sm:whitespace-normal">
+              <span className="font-bold">Kling 4.0 · Conservation 7 jours :</span>{" "}
+              <span className="sm:hidden">téléchargez vos vidéos dans la galerie pour les conserver.</span>
+              <span className="hidden sm:inline">les liens vidéo Higgsfield expirent au bout de 7 jours. Utilisez le bouton « Télécharger » dans la galerie pour les sauvegarder.</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileTab("gallery")}
+            className="xl:hidden shrink-0 text-[10px] font-bold text-sky-700 bg-sky-100/90 hover:bg-sky-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+          >
+            Voir galerie
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setMobileTab("gallery")}
-          className="xl:hidden shrink-0 text-[10px] font-bold text-sky-700 bg-sky-100/90 hover:bg-sky-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
-        >
-          Voir galerie
-        </button>
-      </div>
+      ) : (
+        <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl sm:rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-emerald-950">
+          <div className="flex items-center gap-2 min-w-0">
+            <HardDrive className="w-4 h-4 text-emerald-600 shrink-0" />
+            <p className="text-[11px] sm:text-xs leading-relaxed truncate sm:whitespace-normal">
+              <span className="font-bold">Muse Video 2 · Stockage permanent :</span>{" "}
+              <span className="sm:hidden">copie auto dans votre espace + audio &amp; dialogues natifs.</span>
+              <span className="hidden sm:inline">chaque vidéo terminée est copiée et vérifiée dans votre stockage Supabase avant nettoyage chez Venice. La génération continue même si vous fermez la page.</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileTab("gallery")}
+            className="xl:hidden shrink-0 text-[10px] font-bold text-emerald-800 bg-emerald-100/90 hover:bg-emerald-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+          >
+            Voir galerie
+          </button>
+        </div>
+      )}
 
       {/* Navigation Mobile Immersive : [✦ Studio Vidéo] vs [🎬 Galerie & Rendu (N)] */}
       <div className="xl:hidden flex items-center p-1 rounded-2xl bg-slate-900 text-white shadow-md">
@@ -1397,7 +1624,14 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
             mobileTab === "studio" ? "block" : "hidden xl:block"
           }`}
         >
-          <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
+          {activeProvider === "venice" ? (
+            <MuseVideoStudioForm
+              effectiveMaxDuration={effectiveMaxDuration}
+              onVideoCreated={handleMuseVideoCreated}
+              prefill={musePrefill}
+            />
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
             {/* Sélecteur Principal : Texte -> Vidéo vs Image / Références -> Vidéo */}
             <div>
               <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">
@@ -2201,6 +2435,7 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
               )}
             </button>
           </form>
+          )}
         </div>
 
         {/* =================================================================== */}
@@ -2286,9 +2521,28 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {videos.map((vid) => {
-                const expiration = getExpirationState(vid.expires_at);
+                const venice = isVeniceRecord(vid);
+                const expiration = getExpirationState(vid.expires_at, venice);
                 const isNonBilled = NON_BILLED_VIDEO_STATUSES.has(vid.status);
                 const isTimedOut = timedOutIds.has(vid.id);
+                const createdTime = new Date(vid.created_at).getTime();
+                const elapsedMs =
+                  typeof vid.execution_duration_ms === "number" &&
+                  vid.execution_duration_ms > 0
+                    ? vid.execution_duration_ms
+                    : Number.isFinite(createdTime)
+                    ? Math.max(0, nowMs - createdTime)
+                    : 0;
+                const avgMs =
+                  typeof vid.average_execution_time_ms === "number" &&
+                  vid.average_execution_time_ms > 0
+                    ? vid.average_execution_time_ms
+                    : null;
+                const progressPct = avgMs
+                  ? Math.min(95, Math.max(8, Math.round((elapsedMs / avgMs) * 100)))
+                  : null;
+                const posterUrl =
+                  vid.thumbnail_url || vid.input_image_url || undefined;
 
                 return (
                   <div
@@ -2297,11 +2551,24 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                   >
                     <div>
                       <div className="relative aspect-video bg-slate-950 flex items-center justify-center overflow-hidden">
+                        {/* Badge moteur en surimpression haut-gauche */}
+                        <span
+                          className={`absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold backdrop-blur-md ${
+                            venice
+                              ? "bg-slate-900/80 text-orange-300 border border-orange-400/30"
+                              : "bg-slate-900/80 text-sky-300 border border-sky-400/30"
+                          }`}
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          <span>{venice ? "Muse Video 2" : "Kling 4.0"}</span>
+                        </span>
+
                         {vid.status === "completed" &&
                         vid.video_url &&
                         !expiration.isExpired ? (
                           <video
                             src={vid.video_url}
+                            poster={posterUrl}
                             controls
                             playsInline
                             preload="metadata"
@@ -2321,20 +2588,51 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                           </div>
                         ) : vid.status === "queued" ||
                           vid.status === "in_progress" ? (
-                          <div className="p-4 sm:p-5 text-center space-y-2">
-                            <div className="relative w-10 h-10 mx-auto flex items-center justify-center">
-                              <div className="absolute inset-0 rounded-full bg-orange-500/20 animate-ping" />
+                          <div className="relative w-full h-full p-4 sm:p-5 flex flex-col items-center justify-center text-center space-y-2.5">
+                            {posterUrl && (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img
+                                src={posterUrl}
+                                alt="Miniature"
+                                className="absolute inset-0 w-full h-full object-cover opacity-20 blur-[2px]"
+                              />
+                            )}
+                            <div className="relative w-11 h-11 mx-auto flex items-center justify-center">
+                              <div className="absolute inset-0 rounded-full bg-orange-500/25 animate-ping" />
                               <Loader2 className="w-7 h-7 text-sama-orange animate-spin relative" />
                             </div>
-                            <div className="text-xs sm:text-sm font-bold text-white">
+                            <div className="relative text-xs sm:text-sm font-bold text-white">
                               {vid.status === "queued"
-                                ? "En file d'attente chez Higgsfield..."
-                                : "Rendu Kling 4.0 en cours..."}
+                                ? venice
+                                  ? "En file d'attente chez Venice…"
+                                  : "En file d'attente chez Higgsfield…"
+                                : venice
+                                ? "Rendu Muse Video 2 en cours…"
+                                : "Rendu Kling 4.0 en cours…"}
                             </div>
-                            <p className="text-[10px] sm:text-[11px] text-slate-400 max-w-xs mx-auto">
+                            <div className="relative inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-mono text-orange-200">
+                              <Clock className="w-3 h-3 text-sama-orange" />
+                              <span>Écoulé : {formatElapsedTime(elapsedMs)}</span>
+                              {avgMs && (
+                                <span className="text-slate-300">
+                                  / ~{formatElapsedTime(avgMs)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="relative w-44 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                              {progressPct !== null ? (
+                                <div
+                                  className="h-full bg-gradient-to-r from-sama-orange to-amber-300 transition-all duration-700"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              ) : (
+                                <div className="h-full w-1/2 bg-gradient-to-r from-sama-orange to-amber-300 animate-pulse rounded-full" />
+                              )}
+                            </div>
+                            <p className="relative text-[10px] sm:text-[11px] text-slate-300 max-w-xs mx-auto">
                               {isTimedOut
                                 ? "Délai dépassé. Cliquez sur « Vérifier » pour actualiser."
-                                : "Calcul GPU en direct · Vos crédits restent garantis."}
+                                : "Continue en tâche de fond même si vous fermez la page."}
                             </p>
                             {isTimedOut && (
                               <button
@@ -2351,7 +2649,7 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                                   });
                                   pollSingleJob(vid.id);
                                 }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sama-orange text-white text-[11px] font-bold cursor-pointer"
+                                className="relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sama-orange text-white text-[11px] font-bold cursor-pointer"
                               >
                                 <RefreshCw className="w-3 h-3" />
                                 <span>Vérifier maintenant</span>
@@ -2373,6 +2671,11 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                                 {vid.error_message}
                               </p>
                             )}
+                            {vid.credits_refunded === true && (
+                              <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                                Crédits remboursés par Venice
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -2380,7 +2683,7 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                       <div className="p-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           {renderStatusBadge(vid.status)}
-                          <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                          <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-full font-mono">
                             {isNonBilled
                               ? "0,00 $ (non facturé)"
                               : formatUsd(vid.estimated_cost_usd)}
@@ -2388,8 +2691,16 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
-                          <span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">
-                            {getModeDisplayLabel(vid.mode)}
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold ${
+                              venice
+                                ? "bg-orange-50 text-[#EA580C]"
+                                : "bg-sky-50 text-sky-700"
+                            }`}
+                          >
+                            {venice
+                              ? getMuseModelLabel(vid.model_id)
+                              : `Kling 4.0 · ${getModeDisplayLabel(vid.mode)}`}
                           </span>
                           <span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">
                             {vid.duration} s
@@ -2399,7 +2710,8 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                           </span>
                           {vid.aspect_ratio && (
                             <span className="px-2 py-0.5 rounded bg-slate-100 font-semibold">
-                              {vid.aspect_ratio === "adaptive"
+                              {vid.aspect_ratio === "adaptive" ||
+                              vid.aspect_ratio === "auto"
                                 ? "Auto"
                                 : vid.aspect_ratio}
                             </span>
@@ -2455,7 +2767,11 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                                   : "text-emerald-700"
                               }`}
                             >
-                              <Clock className="w-3 h-3 shrink-0" />
+                              {expiration.isPermanent ? (
+                                <HardDrive className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <Clock className="w-3 h-3 shrink-0" />
+                              )}
                               <span>{expiration.label}</span>
                             </div>
                           )}
@@ -2463,55 +2779,102 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                       </div>
                     </div>
 
-                    <div className="px-4 pb-4 pt-2 border-t border-slate-100 flex items-center gap-2">
+                    <div className="px-4 pb-4 pt-2.5 border-t border-slate-100 space-y-2">
                       {vid.status === "completed" &&
                         vid.video_url &&
                         !expiration.isExpired && (
+                          <div className="grid grid-cols-3 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleRegenerateVideo(vid)}
+                              className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-700 transition-colors cursor-pointer"
+                              title="Recharger les paramètres dans le studio"
+                            >
+                              <RotateCcw className="w-3 h-3 text-slate-500" />
+                              <span>Régénérer</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleEditWithMuse(vid)}
+                              className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border border-orange-200 bg-orange-50/70 hover:bg-orange-100 text-[11px] font-bold text-[#EA580C] transition-colors cursor-pointer"
+                              title="Modifier cette vidéo avec Muse Video 2"
+                            >
+                              <Wand2 className="w-3 h-3" />
+                              <span>Modifier</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleExtendWithMuse(vid)}
+                              className="inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border border-slate-900 bg-slate-900 hover:bg-slate-800 text-[11px] font-bold text-white transition-colors cursor-pointer"
+                              title="Prolonger cette vidéo avec Muse Video 2"
+                            >
+                              <FastForward className="w-3 h-3 text-sama-orange" />
+                              <span>Prolonger</span>
+                            </button>
+                          </div>
+                        )}
+
+                      <div className="flex items-center gap-2">
+                        {vid.status === "completed" &&
+                          vid.video_url &&
+                          !expiration.isExpired && (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadVideo(vid)}
+                              disabled={downloadingId === vid.id}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-gradient-to-r from-sama-orange to-[#FF8533] hover:from-[#E66000] hover:to-sama-orange text-white text-xs font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50"
+                            >
+                              {downloadingId === vid.id ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Téléchargement...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Télécharger (.mp4)</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+
+                        {vid.status !== "completed" && vid.prompt && (
                           <button
                             type="button"
-                            onClick={() => handleDownloadVideo(vid)}
-                            disabled={downloadingId === vid.id}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-gradient-to-r from-sama-orange to-[#FF8533] hover:from-[#E66000] hover:to-sama-orange text-white text-xs font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50"
+                            onClick={() => handleRegenerateVideo(vid)}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
                           >
-                            {downloadingId === vid.id ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>Téléchargement...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Download className="w-3.5 h-3.5" />
-                                <span>Télécharger (.mp4)</span>
-                              </>
-                            )}
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Recharger le prompt</span>
                           </button>
                         )}
 
-                      {vid.status === "queued" && (
+                        {vid.status === "queued" && !venice && (
+                          <button
+                            type="button"
+                            onClick={() => handleCancelJob(vid)}
+                            disabled={cancelingId === vid.id}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {cancelingId === vid.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Ban className="w-3.5 h-3.5" />
+                            )}
+                            <span>Annuler</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
-                          onClick={() => handleCancelJob(vid)}
-                          disabled={cancelingId === vid.id}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                          onClick={() => setVideoToDelete(vid)}
+                          className="p-2 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-600 text-rose-600 hover:text-white transition-colors cursor-pointer ml-auto"
+                          title="Supprimer cette vidéo"
+                          aria-label="Supprimer cette vidéo"
                         >
-                          {cancelingId === vid.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Ban className="w-3.5 h-3.5" />
-                          )}
-                          <span>Annuler</span>
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => setVideoToDelete(vid)}
-                        className="p-2 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-600 text-rose-600 hover:text-white transition-colors cursor-pointer ml-auto"
-                        title="Supprimer cette vidéo"
-                        aria-label="Supprimer cette vidéo"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -2543,8 +2906,8 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                 </h4>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                   Cette action retirera définitivement cette création de
-                  l&apos;historique du dashboard et demandera la suppression des
-                  fichiers distants chez Higgsfield.
+                  l&apos;historique du dashboard ainsi que le fichier associé
+                  dans votre stockage.
                 </p>
               </div>
             </div>

@@ -39,7 +39,7 @@ export async function GET(
     const supabaseAdmin = getServerSupabaseClient();
     const { data: row, error } = await supabaseAdmin
       .from("video_generations")
-      .select("id, video_url, expires_at, status")
+      .select("id, provider, model_id, video_url, expires_at, status")
       .eq("id", id)
       .maybeSingle();
 
@@ -97,7 +97,12 @@ export async function GET(
       );
     }
 
-    const filename = `sama-pub-kling4-${id.slice(0, 8)}.mp4`;
+    const isVenice =
+      row.provider === "venice" ||
+      String(row.model_id || "").startsWith("muse-video-2");
+    const filename = isVenice
+      ? `sama-pub-muse2-${id.slice(0, 8)}.mp4`
+      : `sama-pub-kling4-${id.slice(0, 8)}.mp4`;
     const headers = new Headers();
     headers.set(
       "Content-Type",

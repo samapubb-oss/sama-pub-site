@@ -16,6 +16,14 @@ import {
   validateVideoGenerationPayload,
 } from "@/lib/higgsfield";
 import { NON_BILLED_VIDEO_STATUSES, formatUsd } from "@/lib/video-pricing";
+import { estimateMuseFallbackCostUsd } from "@/lib/venice-models";
+import {
+  VeniceClientError,
+  queueVeniceVideo,
+  quoteVeniceVideo,
+  sanitizeVeniceDiagnostic,
+  validateAndBuildVeniceRequest,
+} from "@/lib/venice";
 import type { CreateVideoPayload, VideoQuotaSummary } from "@/types/video";
 
 export const dynamic = "force-dynamic";
@@ -259,6 +267,153 @@ export async function POST(req: NextRequest) {
       };
     }
 
+    // === BRANCHE VENICE (MUSE VIDEO 2) ===
+    if (rawPayload.provider === "venice") {
+      const validatedVenice = validateAndBuildVeniceRequest(rawPayload);
+      const supabaseAdmin = getServerSupabaseClient();
+
+      // Déduplication locale stricte sur Idempotency-Key (ne jamais relancer automatiquement une génération payante)
+      const { data: existingByKey, error: existingErr } = await supabaseAdmin
+        .from("video_generations")
+        .select("*")
+        .eq("idempotency_key", validatedVenice.idempotencyKey)
+        .maybeSingle();
+
+      if (existingErr && isMissingTableError(existingErr)) {
+        return NextResponse.json(
+          {
+            success: false,
+            migrationRequired: true,
+            error:
+              "La table Supabase public.video_generations n'est pas encore créée.",
+          },
+          { status: 503 }
+        );
+      }
+
+      if (existingByKey) {
+        return NextResponse.json({
+          success: true,
+          deduplicated: true,
+          data: {
+            ...existingByKey,
+            estimated_cost_usd: Number(existingByKey.estimated_cost_usd || 0),
+          },
+        });
+      }
+
+      // Prix réel via POST /video/quote avant lancement
+      let realCostUsd = estimateMuseFallbackCostUsd(validatedVenice.duration);
+      try {
+        const quoted = await quoteVeniceVideo({
+          mode: validatedVenice.mode,
+          duration: validatedVenice.duration,
+          aspectRatio: validatedVenice.aspectRatio,
+          imageUrl: validatedVenice.imageUrl,
+          videoUrl: validatedVenice.videoUrl,
+        });
+        realCostUsd = quoted.quoteUsd;
+      } catch (quoteErr) {
+        console.warn(
+          "Avertissement /video/quote avant lancement :",
+          sanitizeVeniceDiagnostic(quoteErr)
+        );
+      }
+
+      // Garde-fous coûts & quotas journaliers / mensuels
+      const quotas = await computeQuotaSummary(supabaseAdmin, userIdentifier);
+      if (quotas.usedToday >= quotas.maxDailyGenerations) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: buildQuotaExceededMessage({
+              type: "daily",
+              limit: quotas.maxDailyGenerations,
+              used: quotas.usedToday,
+            }),
+          },
+          { status: 429 }
+        );
+      }
+
+      const projectedMonthSpend = quotas.usedThisMonthUsd + realCostUsd;
+      if (projectedMonthSpend > quotas.maxMonthlyBudgetUsd) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `${buildQuotaExceededMessage({
+              type: "monthly",
+              limit: quotas.maxMonthlyBudgetUsd,
+              used: quotas.usedThisMonthUsd,
+            })} Coût réel de cette vidéo : ${formatUsd(realCostUsd)}.`,
+          },
+          { status: 429 }
+        );
+      }
+
+      // Lancement asynchrone unique (JAMAIS de relance automatique payante)
+      const receipt = await queueVeniceVideo(validatedVenice.queueBody);
+
+      // Enregistrement IMMÉDIAT du queue_id et de download_url (donné une seule fois par Venice)
+      const nowIso = new Date().toISOString();
+      const { data: inserted, error: insertError } = await supabaseAdmin
+        .from("video_generations")
+        .upsert(
+          {
+            provider: "venice",
+            request_id: receipt.queueId,
+            idempotency_key: validatedVenice.idempotencyKey,
+            mode: validatedVenice.mode,
+            model_id: receipt.model || validatedVenice.modelId,
+            prompt: validatedVenice.prompt,
+            duration: validatedVenice.duration,
+            resolution: validatedVenice.resolution,
+            aspect_ratio: validatedVenice.aspectRatio,
+            input_image_url: validatedVenice.imageUrl || null,
+            end_image_url: null,
+            thumbnail_url: validatedVenice.thumbnailUrl || null,
+            status: "queued",
+            status_url: null,
+            cancel_url: null,
+            download_url: receipt.downloadUrl,
+            estimated_cost_usd: realCostUsd,
+            correlation_id: receipt.requestId || null,
+            created_by: userIdentifier,
+            updated_at: nowIso,
+          },
+          { onConflict: "idempotency_key" }
+        )
+        .select("*")
+        .single();
+
+      if (insertError || !inserted) {
+        console.error(
+          "Erreur insertion video_generations (Venice) :",
+          sanitizeVeniceDiagnostic(insertError?.message)
+        );
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "La génération Muse Video 2 a été lancée chez Venice, mais son enregistrement en base a échoué.",
+          },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json(
+        {
+          success: true,
+          data: {
+            ...inserted,
+            estimated_cost_usd: Number(inserted.estimated_cost_usd || 0),
+          },
+        },
+        { status: 201 }
+      );
+    }
+
+    // === BRANCHE HIGGSFIELD (KLING 4.0 — EXISTANT INCHANGÉ) ===
     // 1. Validation stricte côté serveur
     const validated = validateVideoGenerationPayload(rawPayload);
     const supabaseAdmin = getServerSupabaseClient();
@@ -341,6 +496,7 @@ export async function POST(req: NextRequest) {
       .from("video_generations")
       .upsert(
         {
+          provider: "higgsfield",
           request_id: receipt.requestId,
           idempotency_key: validated.idempotencyKey,
           mode: validated.mode,
@@ -390,6 +546,20 @@ export async function POST(req: NextRequest) {
       { status: 201 }
     );
   } catch (err: unknown) {
+    if (err instanceof VeniceClientError) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: err.code,
+          error: err.message,
+          retryable: err.retryable,
+          creditsRefunded: err.creditsRefunded,
+          suggestedPrompt: err.suggestedPrompt,
+        },
+        { status: err.statusCode }
+      );
+    }
+
     if (err instanceof HiggsfieldClientError) {
       return NextResponse.json(
         {

@@ -318,14 +318,18 @@ export type Database = {
       video_generations: {
         Row: {
           aspect_ratio: string | null
+          average_execution_time_ms: number | null
           cancel_url: string | null
           correlation_id: string | null
           created_at: string
           created_by: string
+          credits_refunded: boolean | null
+          download_url: string | null
           duration: number
           end_image_url: string | null
           error_message: string | null
           estimated_cost_usd: number
+          execution_duration_ms: number | null
           expires_at: string | null
           id: string
           idempotency_key: string
@@ -333,23 +337,30 @@ export type Database = {
           mode: string
           model_id: string
           prompt: string | null
+          provider: string
           request_id: string | null
           resolution: string
           status: string
           status_url: string | null
+          storage_path: string | null
+          thumbnail_url: string | null
           updated_at: string
           video_url: string | null
         }
         Insert: {
           aspect_ratio?: string | null
+          average_execution_time_ms?: number | null
           cancel_url?: string | null
           correlation_id?: string | null
           created_at?: string
           created_by?: string
+          credits_refunded?: boolean | null
+          download_url?: string | null
           duration: number
           end_image_url?: string | null
           error_message?: string | null
           estimated_cost_usd?: number
+          execution_duration_ms?: number | null
           expires_at?: string | null
           id?: string
           idempotency_key: string
@@ -357,23 +368,30 @@ export type Database = {
           mode: string
           model_id: string
           prompt?: string | null
+          provider?: string
           request_id?: string | null
           resolution: string
           status?: string
           status_url?: string | null
+          storage_path?: string | null
+          thumbnail_url?: string | null
           updated_at?: string
           video_url?: string | null
         }
         Update: {
           aspect_ratio?: string | null
+          average_execution_time_ms?: number | null
           cancel_url?: string | null
           correlation_id?: string | null
           created_at?: string
           created_by?: string
+          credits_refunded?: boolean | null
+          download_url?: string | null
           duration?: number
           end_image_url?: string | null
           error_message?: string | null
           estimated_cost_usd?: number
+          execution_duration_ms?: number | null
           expires_at?: string | null
           id?: string
           idempotency_key?: string
@@ -381,10 +399,13 @@ export type Database = {
           mode?: string
           model_id?: string
           prompt?: string | null
+          provider?: string
           request_id?: string | null
           resolution?: string
           status?: string
           status_url?: string | null
+          storage_path?: string | null
+          thumbnail_url?: string | null
           updated_at?: string
           video_url?: string | null
         }
