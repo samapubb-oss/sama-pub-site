@@ -60,6 +60,14 @@ export const MAX_VENICE_AUDIO_BYTES = 15 * 1024 * 1024; // 15 Mo
 
 export const VIDEO_STORAGE_BUCKET = "videos-studio";
 
+/**
+ * Rétention courte par défaut sur Supabase Storage (forfait gratuit préservé) :
+ * - Vidéos générées Muse Video 2 : 6 heures (configurable via VIDEO_STORAGE_RETENTION_HOURS)
+ * - Fichiers de référence temporaires (images/vidéos/audios uploadés) : 2 heures
+ */
+export const VENICE_DEFAULT_VIDEO_RETENTION_HOURS = 6;
+export const VENICE_DEFAULT_INPUT_RETENTION_HOURS = 2;
+
 export interface MuseV2ModeDefinition {
   mode: MuseV2Mode;
   modelId: MuseV2ModelId;

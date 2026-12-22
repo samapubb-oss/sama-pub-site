@@ -15,6 +15,8 @@ import {
   MUSE_V2_MIN_DURATION,
   MUSE_V2_MODES,
   MUSE_V2_RESOLUTION,
+  VENICE_DEFAULT_INPUT_RETENTION_HOURS,
+  VENICE_DEFAULT_VIDEO_RETENTION_HOURS,
   VIDEO_STORAGE_BUCKET,
   estimateMuseFallbackCostUsd,
   isMuseV2Mode,
@@ -988,7 +990,7 @@ export async function persistVeniceVideoToStorage(
     .from(VIDEO_STORAGE_BUCKET)
     .upload(storagePath, params.buffer, {
       contentType: "video/mp4",
-      cacheControl: "31536000",
+      cacheControl: "3600",
       upsert: true,
     });
 
@@ -1091,5 +1093,190 @@ export async function revokeVeniceDownloadUrl(downloadUrl: string): Promise<void
     });
   } catch {
     // Optionnel / best-effort
+  }
+}
+
+/**
+ * Durée de conservation courte (en heures) des MP4 Muse Video 2 sur Supabase Storage.
+ * Défaut : 6 heures (forfait gratuit Supabase préservé). Configurable via VIDEO_STORAGE_RETENTION_HOURS.
+ */
+export function getVeniceVideoRetentionHours(): number {
+  const raw = Number(
+    process.env.VIDEO_STORAGE_RETENTION_HOURS ||
+      VENICE_DEFAULT_VIDEO_RETENTION_HOURS
+  );
+  if (!Number.isFinite(raw) || raw < 1) {
+    return VENICE_DEFAULT_VIDEO_RETENTION_HOURS;
+  }
+  return Math.min(72, Math.round(raw));
+}
+
+export function computeVeniceExpiresAtIso(fromMs = Date.now()): string {
+  const hours = getVeniceVideoRetentionHours();
+  return new Date(fromMs + hours * 60 * 60 * 1000).toISOString();
+}
+
+let lastAutoCleanupAtMs = 0;
+const AUTO_CLEANUP_THROTTLE_MS = 5 * 60 * 1000; // max 1 passe auto toutes les 5 min
+
+export interface StorageCleanupSummary {
+  deletedVideoFiles: number;
+  deletedInputFiles: number;
+  freedBytes: number;
+}
+
+/**
+ * Purge automatiquement sur Supabase Storage (`videos-studio`) :
+ * 1. Les MP4 générés Muse Video 2 dont `expires_at` est dépassé (conservation courte 6h).
+ * 2. Les fichiers temporaires d'entrée (`inputs/venice/...`) de plus de 2 heures.
+ * Conserve l'historique texte/prompt en base de données mais libère 100 % de l'espace Storage.
+ */
+export async function cleanupExpiredVeniceStorage(
+  supabaseAdmin: SupabaseClient<Database>,
+  options?: {
+    force?: boolean;
+    purgeRecentInputsMinutes?: number;
+    purgeAllGeneratedVideos?: boolean;
+  }
+): Promise<StorageCleanupSummary> {
+  const now = Date.now();
+  if (
+    !options?.force &&
+    now - lastAutoCleanupAtMs < AUTO_CLEANUP_THROTTLE_MS
+  ) {
+    return { deletedVideoFiles: 0, deletedInputFiles: 0, freedBytes: 0 };
+  }
+  lastAutoCleanupAtMs = now;
+
+  let deletedVideoFiles = 0;
+  let deletedInputFiles = 0;
+  let freedBytes = 0;
+
+  try {
+    // 1. Purger les MP4 générés expirés (ou tous si demandé explicitement)
+    const nowIso = new Date(now).toISOString();
+    let query = supabaseAdmin
+      .from("video_generations")
+      .select("id, storage_path, expires_at")
+      .eq("provider", "venice")
+      .not("storage_path", "is", null);
+
+    if (!options?.purgeAllGeneratedVideos) {
+      query = query.lt("expires_at", nowIso);
+    }
+
+    const { data: expiredRows } = await query;
+
+    if (expiredRows && expiredRows.length > 0) {
+      const pathsToRemove = expiredRows
+        .map((r) => r.storage_path)
+        .filter((p): p is string => typeof p === "string" && p.length > 0);
+
+      if (pathsToRemove.length > 0) {
+        // Mesurer la taille libérée avant suppression
+        const { data: listedGen } = await supabaseAdmin.storage
+          .from(VIDEO_STORAGE_BUCKET)
+          .list("generated/venice", { limit: 200 });
+        const sizeMap = new Map<string, number>();
+        for (const f of listedGen || []) {
+          sizeMap.set(
+            `generated/venice/${f.name}`,
+            Number((f.metadata as Record<string, unknown>)?.size || 0)
+          );
+        }
+        for (const p of pathsToRemove) {
+          freedBytes += sizeMap.get(p) || 0;
+        }
+
+        const { error: rmErr } = await supabaseAdmin.storage
+          .from(VIDEO_STORAGE_BUCKET)
+          .remove(pathsToRemove);
+
+        if (!rmErr) {
+          deletedVideoFiles = pathsToRemove.length;
+          const expiredIds = expiredRows.map((r) => r.id);
+          await supabaseAdmin
+            .from("video_generations")
+            .update({
+              storage_path: null,
+              video_url: null,
+              expires_at: nowIso,
+              updated_at: nowIso,
+            })
+            .in("id", expiredIds);
+        }
+      }
+    }
+
+    // 2. Purger les médias temporaires d'entrée (`inputs/venice/...`)
+    const inputCutoffMs =
+      now -
+      (typeof options?.purgeRecentInputsMinutes === "number"
+        ? options.purgeRecentInputsMinutes * 60 * 1000
+        : VENICE_DEFAULT_INPUT_RETENTION_HOURS * 60 * 60 * 1000);
+
+    const inputFolders = [
+      "inputs/venice/images",
+      "inputs/venice/videos",
+      "inputs/venice/audios",
+    ];
+    const oldInputPaths: string[] = [];
+
+    for (const folder of inputFolders) {
+      const { data: files } = await supabaseAdmin.storage
+        .from(VIDEO_STORAGE_BUCKET)
+        .list(folder, { limit: 200 });
+      for (const f of files || []) {
+        const createdAt = f.created_at ? new Date(f.created_at).getTime() : 0;
+        if (createdAt > 0 && createdAt < inputCutoffMs) {
+          oldInputPaths.push(`${folder}/${f.name}`);
+          freedBytes += Number((f.metadata as Record<string, unknown>)?.size || 0);
+        }
+      }
+    }
+
+    if (oldInputPaths.length > 0) {
+      const { error: rmInputsErr } = await supabaseAdmin.storage
+        .from(VIDEO_STORAGE_BUCKET)
+        .remove(oldInputPaths);
+      if (!rmInputsErr) {
+        deletedInputFiles = oldInputPaths.length;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "Avertissement nettoyage auto videos-studio :",
+      sanitizeVeniceDiagnostic(err)
+    );
+  }
+
+  return { deletedVideoFiles, deletedInputFiles, freedBytes };
+}
+
+/**
+ * Calcule l'espace actuellement utilisé (en Mo) dans le bucket `videos-studio`.
+ */
+export async function getVeniceStorageUsageMb(
+  supabaseAdmin: SupabaseClient<Database>
+): Promise<number> {
+  try {
+    const folders = [
+      "generated/venice",
+      "inputs/venice/images",
+      "inputs/venice/videos",
+      "inputs/venice/audios",
+    ];
+    let totalBytes = 0;
+    for (const folder of folders) {
+      const { data: files } = await supabaseAdmin.storage
+        .from(VIDEO_STORAGE_BUCKET)
+        .list(folder, { limit: 200 });
+      for (const f of files || []) {
+        totalBytes += Number((f.metadata as Record<string, unknown>)?.size || 0);
+      }
+    }
+    return Math.round((totalBytes / (1024 * 1024)) * 100) / 100;
+  } catch {
+    return 0;
   }
 }

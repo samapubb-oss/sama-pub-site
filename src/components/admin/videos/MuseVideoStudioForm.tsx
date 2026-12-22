@@ -1732,7 +1732,7 @@ export const MuseVideoStudioForm: React.FC<MuseVideoStudioFormProps> = ({
           <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
             {quoteNote
               ? quoteNote
-              : `${duration} s · 720p · ${aspectRatio} · stockage persistant inclus`}
+              : `${duration} s · 720p · ${aspectRatio} · conservation courte 6 h (à télécharger)`}
           </p>
         </div>
         <div className="text-right shrink-0">

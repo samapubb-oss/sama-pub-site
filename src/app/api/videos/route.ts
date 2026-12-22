@@ -19,6 +19,9 @@ import { NON_BILLED_VIDEO_STATUSES, formatUsd } from "@/lib/video-pricing";
 import { estimateMuseFallbackCostUsd } from "@/lib/venice-models";
 import {
   VeniceClientError,
+  cleanupExpiredVeniceStorage,
+  getVeniceStorageUsageMb,
+  getVeniceVideoRetentionHours,
   queueVeniceVideo,
   quoteVeniceVideo,
   sanitizeVeniceDiagnostic,
@@ -110,6 +113,9 @@ export async function GET(req: NextRequest) {
     const userIdentifier = getAdminUserIdentifier(req);
     const supabaseAdmin = getServerSupabaseClient();
 
+    // Purge auto silencieuse (max 1 fois / 5 min) des MP4 > 6h et médias d'entrée > 2h
+    await cleanupExpiredVeniceStorage(supabaseAdmin).catch(() => null);
+
     const { data, error } = await supabaseAdmin
       .from("video_generations")
       .select("*")
@@ -151,7 +157,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const quotas = await computeQuotaSummary(supabaseAdmin, userIdentifier);
+    const [quotas, storageUsageMb] = await Promise.all([
+      computeQuotaSummary(supabaseAdmin, userIdentifier),
+      getVeniceStorageUsageMb(supabaseAdmin),
+    ]);
 
     return NextResponse.json(
       {
@@ -162,6 +171,8 @@ export async function GET(req: NextRequest) {
         })),
         migrationRequired: false,
         quotas,
+        storageUsageMb,
+        retentionHours: getVeniceVideoRetentionHours(),
       },
       {
         headers: {

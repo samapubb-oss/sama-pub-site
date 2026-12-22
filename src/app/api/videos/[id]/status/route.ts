@@ -8,6 +8,7 @@ import {
 import {
   VeniceClientError,
   completeVeniceVideo,
+  computeVeniceExpiresAtIso,
   downloadFromVeniceDownloadUrl,
   persistVeniceVideoToStorage,
   retrieveVeniceVideo,
@@ -245,7 +246,8 @@ export async function GET(
           contentType: "video/mp4",
         });
 
-        // 2. Enregistrer l'URL permanente dans Supabase avant de nettoyer chez Venice
+        // 2. Enregistrer l'URL avec expiration courte (6h par défaut pour préserver le forfait gratuit Supabase)
+        const expiresAtIso = computeVeniceExpiresAtIso();
         const { data: completedRow, error: completeUpdateErr } = await supabaseAdmin
           .from("video_generations")
           .update({
@@ -253,7 +255,7 @@ export async function GET(
             video_url: stored.publicUrl,
             storage_path: stored.storagePath,
             download_url: null, // lien privé purgé après téléchargement
-            expires_at: null, // hébergé durablement dans notre stockage
+            expires_at: expiresAtIso,
             error_message: null,
             updated_at: new Date().toISOString(),
           })
@@ -283,7 +285,7 @@ export async function GET(
           video_url: stored.publicUrl,
           storage_path: stored.storagePath,
           download_url: null,
-          expires_at: null,
+          expires_at: expiresAtIso,
         };
 
         return NextResponse.json(
@@ -375,6 +377,7 @@ export async function GET(
                 headCheck?.ok &&
                 Number(headCheck.headers.get("content-length") || 0) > 1024
               ) {
+                const recoveredExpiresAt = computeVeniceExpiresAtIso();
                 const { data: recoveredRow } = await supabaseAdmin
                   .from("video_generations")
                   .update({
@@ -382,7 +385,7 @@ export async function GET(
                     video_url: pubData.publicUrl,
                     storage_path: candidatePath,
                     download_url: null,
-                    expires_at: null,
+                    expires_at: recoveredExpiresAt,
                     error_message: null,
                     updated_at: new Date().toISOString(),
                   })

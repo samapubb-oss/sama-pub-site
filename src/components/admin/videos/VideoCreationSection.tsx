@@ -182,9 +182,9 @@ function getExpirationState(expiresAt: string | null, isVenice = false) {
     if (isVenice) {
       return {
         isExpired: false,
-        isExpiringSoon: false,
-        isPermanent: true,
-        label: "Stockée durablement (Supabase Storage)",
+        isExpiringSoon: true,
+        isPermanent: false,
+        label: "Conservation courte (pensez à télécharger)",
       };
     }
     return {
@@ -201,7 +201,7 @@ function getExpirationState(expiresAt: string | null, isVenice = false) {
       isExpired: false,
       isExpiringSoon: false,
       isPermanent: false,
-      label: "Valable 7 jours",
+      label: isVenice ? "Conservation courte (6 h)" : "Valable 7 jours",
     };
   }
 
@@ -219,12 +219,29 @@ function getExpirationState(expiresAt: string | null, isVenice = false) {
       isExpired: true,
       isExpiringSoon: false,
       isPermanent: false,
-      label: `Expirée le ${formattedDate}`,
+      label: isVenice
+        ? `Purgée du cloud le ${formattedDate} (espace Supabase libéré)`
+        : `Expirée le ${formattedDate}`,
     };
   }
 
-  const hoursLeft = Math.floor(diffMs / (1000 * 60 * 60));
+  const totalMinutesLeft = Math.max(1, Math.ceil(diffMs / (1000 * 60)));
+  const hoursLeft = Math.floor(totalMinutesLeft / 60);
+  const minsLeft = totalMinutesLeft % 60;
   const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+
+  if (isVenice) {
+    const remainingText =
+      hoursLeft > 0
+        ? `${hoursLeft} h ${minsLeft > 0 ? `${minsLeft} min` : ""}`.trim()
+        : `${minsLeft} min`;
+    return {
+      isExpired: false,
+      isExpiringSoon: hoursLeft < 2,
+      isPermanent: false,
+      label: `Auto-suppression cloud dans ${remainingText} · téléchargez vite`,
+    };
+  }
 
   if (hoursLeft < 48) {
     return {
@@ -365,6 +382,10 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
   const [copiedSql, setCopiedSql] = useState(false);
   const [isLoadingGallery, setIsLoadingGallery] = useState(true);
   const [isRefreshingGallery, setIsRefreshingGallery] = useState(false);
+  const [storageUsageMb, setStorageUsageMb] = useState<number>(0);
+  const [retentionHours, setRetentionHours] = useState<number>(6);
+  const [isCleaningStorage, setIsCleaningStorage] = useState(false);
+  const [purgingVideoId, setPurgingVideoId] = useState<string | null>(null);
 
   // Card actions
   const [cancelingId, setCancelingId] = useState<string | null>(null);
@@ -483,6 +504,12 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
         setMigrationRequired(Boolean(json.migrationRequired));
         if (json.quotas) {
           setQuotas(json.quotas);
+        }
+        if (typeof json.storageUsageMb === "number") {
+          setStorageUsageMb(json.storageUsageMb);
+        }
+        if (typeof json.retentionHours === "number") {
+          setRetentionHours(json.retentionHours);
         }
       }
     } catch (err) {
@@ -1295,6 +1322,72 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
     return addedVideoTags;
   };
 
+  const handlePurgeSingleCloudFile = useCallback(
+    async (vid: VideoGenerationRecord) => {
+      setPurgingVideoId(vid.id);
+      try {
+        const res = await fetch("/api/videos/cleanup", {
+          method: "POST",
+          headers: {
+            ...getAuthHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ scope: "single", videoId: vid.id }),
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          showToast(json?.error || "Impossible de libérer ce fichier.");
+          return;
+        }
+        if (typeof json.storageUsageMb === "number") {
+          setStorageUsageMb(json.storageUsageMb);
+        }
+        showToast("Fichier retiré du cloud Supabase (prompt conservé).");
+        fetchVideos(true);
+      } finally {
+        setPurgingVideoId(null);
+      }
+    },
+    [fetchVideos, showToast]
+  );
+
+  const handleCleanupStorage = useCallback(
+    async (scope: "expired" | "all_files") => {
+      if (
+        scope === "all_files" &&
+        !window.confirm(
+          "Vider tous les fichiers vidéo temporaires du stockage Supabase ? Assurez-vous d'avoir téléchargé les vidéos que vous souhaitez garder (vos prompts et votre historique restent conservés)."
+        )
+      ) {
+        return;
+      }
+      setIsCleaningStorage(true);
+      try {
+        const res = await fetch("/api/videos/cleanup", {
+          method: "POST",
+          headers: {
+            ...getAuthHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ scope }),
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          showToast(json?.error || "Erreur lors du nettoyage du stockage.");
+          return;
+        }
+        if (typeof json.storageUsageMb === "number") {
+          setStorageUsageMb(json.storageUsageMb);
+        }
+        showToast(json.message || "Stockage Supabase nettoyé.");
+        fetchVideos(true);
+      } finally {
+        setIsCleaningStorage(false);
+      }
+    },
+    [fetchVideos, showToast]
+  );
+
   const handleMuseVideoCreated = useCallback(
     (created: VideoGenerationRecord) => {
       setVideos((prev) => [
@@ -1427,7 +1520,7 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
               </div>
               <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">
                 {activeProvider === "venice"
-                  ? "Muse Video 2 (4–30 s · 720p · audio & dialogues natifs · stockage permanent)."
+                  ? `Muse Video 2 (4–30 s · 720p · audio & dialogues natifs · conservation courte ${retentionHours} h).`
                   : `Kling 4.0 (3–${effectiveMaxDuration} s · 720p/1080p · références & cadres clés).`}
               </p>
             </div>
@@ -1569,19 +1662,19 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
           </button>
         </div>
       ) : (
-        <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl sm:rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-emerald-950">
+        <div className="bg-amber-50/80 border border-amber-200/80 rounded-xl sm:rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-amber-950">
           <div className="flex items-center gap-2 min-w-0">
-            <HardDrive className="w-4 h-4 text-emerald-600 shrink-0" />
+            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
             <p className="text-[11px] sm:text-xs leading-relaxed truncate sm:whitespace-normal">
-              <span className="font-bold">Muse Video 2 · Stockage permanent :</span>{" "}
-              <span className="sm:hidden">copie auto dans votre espace + audio &amp; dialogues natifs.</span>
-              <span className="hidden sm:inline">chaque vidéo terminée est copiée et vérifiée dans votre stockage Supabase avant nettoyage chez Venice. La génération continue même si vous fermez la page.</span>
+              <span className="font-bold">Conservation courte ({retentionHours} h) :</span>{" "}
+              <span className="sm:hidden">téléchargez vos vidéos — purge auto après {retentionHours} h pour votre forfait gratuit Supabase.</span>
+              <span className="hidden sm:inline">pour préserver votre forfait gratuit Supabase, chaque vidéo est automatiquement supprimée du cloud après {retentionHours} h (et les fichiers de référence après 2 h). Téléchargez vos vidéos dès qu&apos;elles sont prêtes.</span>
             </p>
           </div>
           <button
             type="button"
             onClick={() => setMobileTab("gallery")}
-            className="xl:hidden shrink-0 text-[10px] font-bold text-emerald-800 bg-emerald-100/90 hover:bg-emerald-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+            className="xl:hidden shrink-0 text-[10px] font-bold text-amber-900 bg-amber-100/90 hover:bg-amber-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
           >
             Voir galerie
           </button>
@@ -2468,7 +2561,25 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                 Suivi automatique en temps réel
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+              {storageUsageMb > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleCleanupStorage("all_files")}
+                  disabled={isCleaningStorage}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-[11px] font-bold text-amber-900 transition-colors cursor-pointer disabled:opacity-50"
+                  title="Vider immédiatement les fichiers vidéo temporaires du stockage Supabase (conserve les prompts)"
+                >
+                  {isCleaningStorage ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <HardDrive className="w-3.5 h-3.5 text-amber-600" />
+                  )}
+                  <span>
+                    Cloud : {storageUsageMb.toFixed(1)} Mo · Vider
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setMobileTab("studio")}
@@ -2585,15 +2696,18 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                             className="w-full h-full object-contain bg-black"
                           />
                         ) : vid.status === "completed" &&
-                          expiration.isExpired ? (
+                          (expiration.isExpired || !vid.video_url) ? (
                           <div className="p-4 text-center text-slate-300 space-y-1.5">
-                            <Clock className="w-7 h-7 text-rose-400 mx-auto" />
+                            <Clock className="w-7 h-7 text-amber-400 mx-auto" />
                             <p className="text-xs font-bold text-white">
-                              Lien vidéo expiré (7 jours dépassés)
+                              {venice
+                                ? `Fichier purgé du cloud (${retentionHours} h)`
+                                : "Lien vidéo expiré (7 jours dépassés)"}
                             </p>
                             <p className="text-[11px] text-slate-400">
-                              Les fichiers temporaires ont été purgés par
-                              Higgsfield.
+                              {venice
+                                ? "Supprimé automatiquement pour préserver votre forfait gratuit Supabase."
+                                : "Les fichiers temporaires ont été purgés par Higgsfield."}
                             </p>
                           </div>
                         ) : vid.status === "queued" ||
@@ -2874,6 +2988,26 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
                             <span>Annuler</span>
                           </button>
                         )}
+
+                        {vid.status === "completed" &&
+                          vid.video_url &&
+                          !expiration.isExpired &&
+                          venice && (
+                            <button
+                              type="button"
+                              onClick={() => handlePurgeSingleCloudFile(vid)}
+                              disabled={purgingVideoId === vid.id}
+                              className="p-2.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 transition-colors cursor-pointer disabled:opacity-50"
+                              title="Libérer l'espace Supabase (supprimer le fichier cloud après l'avoir téléchargé)"
+                              aria-label="Libérer l'espace Supabase"
+                            >
+                              {purgingVideoId === vid.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <HardDrive className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
 
                         <button
                           type="button"
