@@ -376,6 +376,7 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
   const [timedOutIds, setTimedOutIds] = useState<Set<string>>(new Set());
 
   const pollStartedAtRef = useRef<Map<string, number>>(new Map());
+  const inFlightPollIdsRef = useRef<Set<string>>(new Set());
   const refMixedInputRef = useRef<HTMLInputElement | null>(null);
   const refImageInputRef = useRef<HTMLInputElement | null>(null);
   const refVideoInputRef = useRef<HTMLInputElement | null>(null);
@@ -498,6 +499,13 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
 
   const pollSingleJob = useCallback(
     async (jobId: string) => {
+      // Empêche tout chevauchement de requêtes /status pour un même job
+      // (crucial pendant le téléchargement/copie d'un MP4 de 20-40 Mo vers Supabase Storage)
+      if (inFlightPollIdsRef.current.has(jobId)) {
+        return;
+      }
+      inFlightPollIdsRef.current.add(jobId);
+
       try {
         const res = await fetch(`/api/videos/${jobId}/status`, {
           method: "GET",
@@ -514,13 +522,15 @@ export const VideoCreationSection: React.FC<VideoCreationSectionProps> = ({
           if (TERMINAL_VIDEO_STATUSES.has(updatedJob.status)) {
             pollStartedAtRef.current.delete(jobId);
             if (updatedJob.status === "completed") {
-              showToast("Votre vidéo Kling 4.0 est prête dans la galerie !");
+              showToast("Votre vidéo est prête dans la galerie !");
             }
             fetchVideos(true);
           }
         }
       } catch {
         // Prochain cycle de polling réessaiera automatiquement
+      } finally {
+        inFlightPollIdsRef.current.delete(jobId);
       }
     },
     [fetchVideos, showToast]

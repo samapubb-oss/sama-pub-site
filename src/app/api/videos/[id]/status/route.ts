@@ -14,6 +14,7 @@ import {
   revokeVeniceDownloadUrl,
   sanitizeVeniceDiagnostic,
 } from "@/lib/venice";
+import { VIDEO_STORAGE_BUCKET } from "@/lib/venice-models";
 import { TERMINAL_VIDEO_STATUSES } from "@/lib/video-pricing";
 
 export const dynamic = "force-dynamic";
@@ -82,6 +83,38 @@ export async function GET(
           error: "Vidéo introuvable.",
         },
         { status: 404 }
+      );
+    }
+
+    // Si la vidéo a déjà été sauvegardée dans notre stockage persistant, ne jamais rappeler l'API externe
+    if (row.storage_path && row.video_url) {
+      let healedRow = row;
+      if (row.status !== "completed" || row.error_message) {
+        const { data: fixed } = await supabaseAdmin
+          .from("video_generations")
+          .update({
+            status: "completed",
+            error_message: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", id)
+          .select("*")
+          .single();
+        if (fixed) healedRow = fixed;
+      }
+      return NextResponse.json(
+        {
+          success: true,
+          data: {
+            ...healedRow,
+            estimated_cost_usd: Number(healedRow.estimated_cost_usd || 0),
+          },
+        },
+        {
+          headers: {
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          },
+        }
       );
     }
 
@@ -284,7 +317,102 @@ export async function GET(
             );
           }
 
-          // Erreur terminale (422 modération / échec, 404/410 expiré, ou échec avec credits_refunded)
+          // PROTECTION ANTI-RACE-CONDITION (poll concurrent pendant l'upload 30 Mo vers Supabase Storage) :
+          // Avant d'écrire un échec, vérifier si une autre requête vient de terminer la copie dans notre stockage !
+          const { data: latestRow } = await supabaseAdmin
+            .from("video_generations")
+            .select("*")
+            .eq("id", id)
+            .maybeSingle();
+
+          if (
+            latestRow &&
+            (latestRow.status === "completed" ||
+              (latestRow.video_url && latestRow.storage_path))
+          ) {
+            let safeCompleted = latestRow;
+            if (latestRow.status !== "completed" || latestRow.error_message) {
+              const { data: fixed } = await supabaseAdmin
+                .from("video_generations")
+                .update({
+                  status: "completed",
+                  error_message: null,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", id)
+                .select("*")
+                .single();
+              if (fixed) safeCompleted = fixed;
+            }
+            return NextResponse.json(
+              {
+                success: true,
+                data: {
+                  ...safeCompleted,
+                  estimated_cost_usd: Number(safeCompleted.estimated_cost_usd || 0),
+                },
+              },
+              {
+                headers: { "Cache-Control": "no-store, no-cache, must-revalidate" },
+              }
+            );
+          }
+
+          // Si Venice renvoie 404/410 (car un autre appel vient de faire /video/complete),
+          // vérifier si le fichier MP4 est déjà présent et valide dans Supabase Storage
+          if (veniceErr.statusCode === 404 || veniceErr.statusCode === 410) {
+            const candidatePath = `generated/venice/${id}.mp4`;
+            const { data: pubData } = supabaseAdmin.storage
+              .from(VIDEO_STORAGE_BUCKET)
+              .getPublicUrl(candidatePath);
+            if (pubData?.publicUrl) {
+              const headCheck = await fetch(pubData.publicUrl, {
+                method: "HEAD",
+                cache: "no-store",
+                signal: AbortSignal.timeout(8_000),
+              }).catch(() => null);
+              if (
+                headCheck?.ok &&
+                Number(headCheck.headers.get("content-length") || 0) > 1024
+              ) {
+                const { data: recoveredRow } = await supabaseAdmin
+                  .from("video_generations")
+                  .update({
+                    status: "completed",
+                    video_url: pubData.publicUrl,
+                    storage_path: candidatePath,
+                    download_url: null,
+                    expires_at: null,
+                    error_message: null,
+                    updated_at: new Date().toISOString(),
+                  })
+                  .eq("id", id)
+                  .select("*")
+                  .single();
+                return NextResponse.json(
+                  {
+                    success: true,
+                    data: {
+                      ...(recoveredRow || {
+                        ...row,
+                        status: "completed",
+                        video_url: pubData.publicUrl,
+                        storage_path: candidatePath,
+                        error_message: null,
+                      }),
+                      estimated_cost_usd: Number(row.estimated_cost_usd || 0),
+                    },
+                  },
+                  {
+                    headers: { "Cache-Control": "no-store, no-cache, must-revalidate" },
+                  }
+                );
+              }
+            }
+          }
+
+          // Erreur terminale réelle (422 modération / échec, ou échec avec credits_refunded)
+          // Protection atomique Postgres : ne JAMAIS écraser une ligne déjà completed / avec video_url
           const terminalStatus =
             veniceErr.code === "venice_content_policy" ? "nsfw" : "failed";
 
@@ -301,8 +429,30 @@ export async function GET(
               updated_at: new Date().toISOString(),
             })
             .eq("id", id)
+            .neq("status", "completed")
+            .is("video_url", null)
             .select("*")
-            .single();
+            .maybeSingle();
+
+          if (!failedRow) {
+            const { data: refreshed } = await supabaseAdmin
+              .from("video_generations")
+              .select("*")
+              .eq("id", id)
+              .maybeSingle();
+            if (refreshed) {
+              return NextResponse.json(
+                {
+                  success: true,
+                  data: {
+                    ...refreshed,
+                    estimated_cost_usd: Number(refreshed.estimated_cost_usd || 0),
+                  },
+                },
+                { headers: { "Cache-Control": "no-store" } }
+              );
+            }
+          }
 
           return NextResponse.json(
             {
